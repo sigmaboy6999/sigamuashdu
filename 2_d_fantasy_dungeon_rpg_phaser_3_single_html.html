@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>2D Fantasy Dungeon RPG (Phaser 3) — Prototype</title>
+  <style>
+    body { margin:0; background:#111; color:#eee; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial; }
+    #game-container { width: 100vw; height: 100vh; overflow:hidden; }
+    .overlay { position: absolute; left: 12px; top: 12px; z-index: 10; }
+    .hud { background: rgba(0,0,0,0.4); padding:8px 10px; border-radius:8px; }
+    .hud b { display:inline-block; min-width:80px; }
+    .inventory { position: absolute; right: 12px; top: 12px; background: rgba(0,0,0,0.4); padding:8px; border-radius:8px; }
+    .crafting { position: absolute; left: 12px; bottom: 12px; background: rgba(0,0,0,0.4); padding:8px; border-radius:8px; }
+    button { background:#2b6; border:none; padding:6px 10px; border-radius:6px; cursor:pointer; }
+    .small { font-size:13px; }
+    .recipe { margin-bottom:6px; }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+  <div class="overlay hud" id="hud">
+    <div>HP: <span id="hp">0</span> / <span id="maxhp">0</span></div>
+    <div>EXP: <span id="exp">0</span> (<span id="tolevel">0</span> to lvl)</div>
+    <div>Level: <span id="level">1</span></div>
+    <div>Class: <span id="pclass">Wojownik</span></div>
+    <div>Weapon: <span id="weapon">Miecz</span></div>
+  </div>
+  <div class="inventory hud" id="inv">
+    <div><b>Inventory</b></div>
+    <div id="items" class="small">- puste -</div>
+  </div>
+  <div class="crafting hud" id="craft">
+    <div><b>Crafting</b></div>
+    <div class="recipe"><button data-recipe="iron_sword">Craft Iron Sword (3 Iron)</button></div>
+    <div class="recipe"><button data-recipe="health_potion">Craft Health Potion (2 Herb,1 Water)</button></div>
+    <div class="recipe"><button data-recipe="longbow">Craft Longbow (2 Wood,3 String)</button></div>
+    <div class="small">Kill enemies to get materials. Use J to attack.</div>
+  </div>
+
+  <!-- Phaser 3 from CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+  <script>
+  // == Simple 2D Dungeon RPG Prototype (Phaser 3) ==
+  // Controls: WASD = move, J = primary attack, K = special (class skill), C = toggle craft area
+  // Paste whole file into an .html and open in browser.
+
+  const TILE = 32; // size
+  const MAP_W = 80; // tiles
+  const MAP_H = 50;
+
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'game-container',
+    width: Math.min(window.innerWidth, MAP_W * TILE),
+    height: Math.min(window.innerHeight, MAP_H * TILE),
+    backgroundColor: '#111',
+    physics: {
+      default: 'arcade',
+      arcade: { gravity: { y:0 }, debug: false }
+    },
+    scene: { preload, create, update }
+  };
+
+  const game = new Phaser.Game(config);
+
+  // Simple utility to clamp
+  const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+
+  // Player classes
+  const CLASSES = {
+    'Wojownik': { hpBase: 100, dmgBase: 12, range: 32, skill: 'ShieldBash' },
+    'Lucznik': { hpBase: 80, dmgBase: 8, range: 200, skill: 'RainOfArrows' },
+    'Mag': { hpBase: 60, dmgBase: 10, range: 180, skill: 'FireNova' }
+  };
+
+  // Crafting recipes
+  const RECIPES = {
+    iron_sword: { name: 'Iron Sword', cost: { Iron:3 }, equip: { type:'weapon', dmg: 6, kind:'melee' } },
+    health_potion: { name: 'Health Potion', cost: { Herb:2, Water:1 }, use: { heal: 40 } },
+    longbow: { name: 'Longbow', cost: { Wood:2, String:3 }, equip: { type:'weapon', dmg: 8, kind:'ranged' } }
+  };
+
+  // Tile map 0 = wall, 1 = floor
+  let mapGrid = [];
+
+  function generateDungeon(w,h){
+    // Simple random room placement + corridor connect
+    // Init walls
+    mapGrid = new Array(h).fill(0).map(()=> new Array(w).fill(0));
+    const rooms = [];
+    const maxRooms = 25;
+    for(let i=0;i<maxRooms;i++){
+      const rw = Phaser.Math.Between(4,12);
+      const rh = Phaser.Math.Between(4,8);
+      const rx = Phaser.Math.Between(1, w - rw - 2);
+      const ry = Phaser.Math.Between(1, h - rh - 2);
+      const room = {x:rx,y:ry,w:rw,h:rh};
+      // check overlap
+      if(rooms.some(r => !(r.x + r.w +1 < room.x || room.x + room.w +1 < r.x || r.y + r.h +1 < room.y || room.y + room.h +1 < r.y))) continue;
+      rooms.push(room);
+      // carve
+      for(let yy=ry; yy<ry+rh; yy++) for(let xx=rx; xx<rx+rw; xx++) mapGrid[yy][xx] = 1;
+      // connect
+      if(rooms.length > 1){
+        const prev = rooms[rooms.length-2];
+        const x1 = Math.floor(prev.x + prev.w/2), y1 = Math.floor(prev.y + prev.h/2);
+        const x2 = Math.floor(room.x + room.w/2), y2 = Math.floor(room.y + room.h/2);
+        if(Math.random() < 0.5){
+          carveH(x1,x2,y1);
+          carveV(y1,y2,x2);
+        } else {
+          carveV(y1,y2,x1);
+          carveH(x1,x2,y2);
+        }
+      }
+    }
+
+    function carveH(x1,x2,y){
+      const start = Math.min(x1,x2), end = Math.max(x1,x2);
+      for(let x=start; x<=end; x++) mapGrid[y][x] = 1;
+    }
+    function carveV(y1,y2,x){
+      const start = Math.min(y1,y2), end = Math.max(y1,y2);
+      for(let y=start; y<=end; y++) mapGrid[y][x] = 1;
+    }
+
+    return mapGrid;
+  }
+
+  function preload(){ }
+
+  function create(){
+    const scene = this;
+    // generate map
+    generateDungeon(MAP_W, MAP_H);
+
+    // camera & world bounds
+    const worldWidth = MAP_W * TILE, worldHeight = MAP_H * TILE;
+    scene.cameras.main.setBounds(0,0, worldWidth, worldHeight);
+    scene.physics.world.setBounds(0,0, worldWidth, worldHeight);
+
+    // draw map into graphics texture for performance
+    const g = scene.add.graphics();
+    for(let y=0;y<MAP_H;y++){
+      for(let x=0;x<MAP_W;x++){
+        const tx = x*TILE, ty = y*TILE;
+        if(mapGrid[y][x] === 1){
+          g.fillStyle(0x222222,1); g.fillRect(tx,ty,TILE,TILE); // floor
+          // random floor details
+          if(Math.random() < 0.01){ g.fillStyle(0x554433,1); g.fillRect(tx+8,ty+8,8,8); }
+        } else {
+          g.fillStyle(0x0b0b0b,1); g.fillRect(tx,ty,TILE,TILE); // wall
+        }
+      }
+    }
+
+    // create groups
+    scene.walls = scene.physics.add.staticGroup();
+    for(let y=0;y<MAP_H;y++) for(let x=0;x<MAP_W;x++) if(mapGrid[y][x]===0) scene.walls.create(x*TILE+TILE/2,y*TILE+TILE/2,'wall').setDisplaySize(TILE,TILE).refreshBody();
+
+    // Player
+    scene.player = scene.physics.add.sprite(100,100).setSize(20,20).setDisplaySize(20,20);
+    scene.player.body.setCollideWorldBounds(true);
+    scene.player.name = 'Player';
+
+    // Choose default class
+    scene.playerClass = 'Wojownik';
+    scene.playerStats = { level:1, exp:0, hp: CLASSES[scene.playerClass].hpBase, maxHp: CLASSES[scene.playerClass].hpBase, dmg: CLASSES[scene.playerClass].dmgBase };
+    scene.playerWeapon = { name:'Rusty Sword', kind:'melee', dmg:4 };
+
+    // Inventory & resources
+    scene.inventory = { Iron:0, Herb:0, Water:0, Wood:0, String:0 };
+    scene.itemsGroup = scene.add.group();
+
+    // Enemies
+    scene.enemies = scene.physics.add.group();
+
+    // Spawn enemies in some floor tiles
+    for(let i=0;i<40;i++){
+      const p = randomFloorTile();
+      const e = scene.enemies.create(p.x, p.y, null).setDisplaySize(20,20);
+      e.setCollideWorldBounds(true);
+      e.hp = 20 + Phaser.Math.Between(0,20);
+      e.maxHp = e.hp;
+      e.speed = Phaser.Math.Between(30,60);
+      e.damage = Phaser.Math.Between(4,10);
+      e.lastAtk = 0;
+    }
+
+    // Colliders
+    scene.physics.add.collider(scene.player, scene.walls);
+    scene.physics.add.collider(scene.enemies, scene.walls);
+
+    // Damage overlap
+    scene.physics.add.overlap(scene.player, scene.enemies, (p,e)=>{
+      // enemy touches player - simple damage cooldown
+      const now = scene.time.now;
+      if(now - e.lastAtk > 800){ e.lastAtk = now; takeDamage(scene, e.damage); }
+    });
+
+    // Camera follow player
+    scene.cameras.main.startFollow(scene.player, true, 0.08, 0.08);
+
+    // Input
+    scene.keys = scene.input.keyboard.addKeys('W,A,S,D,J,K');
+
+    // Projectiles group
+    scene.projectiles = scene.physics.add.group();
+    scene.physics.add.collider(scene.projectiles, scene.walls, (proj)=>{ proj.destroy(); });
+    scene.physics.add.overlap(scene.projectiles, scene.enemies, (proj, enemy)=>{
+      enemy.hp -= proj.dmg || 10; proj.destroy();
+      if(enemy.hp <= 0) killEnemy(scene, enemy);
+    });
+
+    // UI updates
+    updateUI(scene);
+
+    // Show some tutorial text
+    const t = scene.add.text(10, scene.scale.height-40, 'WASD - ruch  |  J - atak  |  K - umiejętność  |  Craft z przycisków', { fontSize:'14px' }).setScrollFactor(0).setDepth(10);
+
+    // Input for crafting buttons
+    document.querySelectorAll('#craft button').forEach(b=>{
+      b.addEventListener('click', ()=>{
+        const r = b.dataset.recipe; tryCraft(scene, r);
+      });
+    });
+
+    // Place the player in a random room center
+    const start = randomFloorTile(); scene.player.x = start.x; scene.player.y = start.y;
+
+    // Spawn chests/items
+    for(let i=0;i<30;i++){ const p = randomFloorTile(); spawnPickup(scene, p.x, p.y); }
+
+    // Simple fog of war: show only nearby
+    scene.visibleRadius = 8; // tiles
+
+    // Handle pointer for ranged aim
+    scene.input.on('pointerdown', (ptr)=>{
+      // click to shoot if ranged
+      if(scene.playerWeapon.kind === 'ranged') shootProjectile(scene, ptr.worldX, ptr.worldY, scene.playerWeapon.dmg + scene.playerStats.level);
+    });
+
+    // Level up thresholds
+    scene.getXpToLevel = lvl => 50 + (lvl-1)*50;
+  }
+
+  function update(time, delta){
+    const scene = this;
+    // Movement
+    const speed = 140;
+    let vx=0, vy=0;
+    if(scene.keys.W.isDown) vy = -1;
+    if(scene.keys.S.isDown) vy = 1;
+    if(scene.keys.A.isDown) vx = -1;
+    if(scene.keys.D.isDown) vx = 1;
+    const mag = Math.hypot(vx,vy) || 1;
+    scene.player.setVelocity((vx/mag)*speed, (vy/mag)*speed);
+
+    // Attack
+    if(Phaser.Input.Keyboard.JustDown(scene.keys.J)) doAttack(scene);
+    if(Phaser.Input.Keyboard.JustDown(scene.keys.K)) doSkill(scene);
+
+    // Enemies AI: simple seek when close
+    scene.enemies.getChildren().forEach(e=>{
+      if(!e.active) return;
+      const dist = Phaser.Math.Distance.Between(e.x,e.y, scene.player.x, scene.player.y);
+      if(dist < 220) {
+        scene.physics.moveToObject(e, scene.player, e.speed);
+      } else {
+        // wander
+        if(!e._moveTimer || scene.time.now > e._moveTimer){
+          const nx = e.x + Phaser.Math.Between(-100,100), ny = e.y + Phaser.Math.Between(-100,100);
+          scene.physics.moveTo(e, nx, ny, e.speed);
+          e._moveTimer = scene.time.now + Phaser.Math.Between(1000,3000);
+        }
+      }
+      // if hp low, die
+      if(e.hp <= 0) killEnemy(scene, e);
+    });
+
+    // update UI
+    updateUI(scene);
+
+    // Fog of war: repaint visible area (cheap method)
+    // (Not implemented fully to keep prototype responsive.)
+  }
+
+  // ---------------- gameplay functions ----------------
+  function randomFloorTile(){
+    while(true){
+      const x = Phaser.Math.Between(1, MAP_W-2), y = Phaser.Math.Between(1, MAP_H-2);
+      if(mapGrid[y][x] === 1) return { x: x*TILE + TILE/2, y: y*TILE + TILE/2 };
+    }
+  }
+
+  function takeDamage(scene, amount){
+    scene.playerStats.hp -= amount;
+    if(scene.playerStats.hp <= 0){ scene.playerStats.hp = 0; // dead -> respawn small
+      // simple respawn
+      const start = randomFloorTile(); scene.player.x = start.x; scene.player.y = start.y; scene.playerStats.hp = scene.playerStats.maxHp; scene.playerStats.exp = Math.max(0, scene.playerStats.exp - 10);
+    }
+  }
+
+  function doAttack(scene){
+    const weapon = scene.playerWeapon;
+    if(weapon.kind === 'melee'){
+      // simple melee cone: damage enemies within range
+      const hits = scene.enemies.getChildren().filter(e => Phaser.Math.Distance.Between(e.x,e.y, scene.player.x, scene.player.y) < 48);
+      hits.forEach(e=>{ e.hp -= (weapon.dmg + scene.playerStats.dmg); if(e.hp <= 0) killEnemy(scene,e); });
+    } else if(weapon.kind === 'ranged'){
+      // create a projectile toward pointer
+      const ptr = scene.input.activePointer; shootProjectile(scene, ptr.worldX, ptr.worldY, weapon.dmg + scene.playerStats.dmg);
+    } else if(weapon.kind === 'magic'){
+      // small arc projectile
+      const ptr = scene.input.activePointer; shootProjectile(scene, ptr.worldX, ptr.worldY, weapon.dmg + scene.playerStats.dmg, 'magic');
+    }
+  }
+
+  function doSkill(scene){
+    const cls = scene.playerClass;
+    if(cls === 'Wojownik'){
+      // shield bash: short range stun & damage
+      const hits = scene.enemies.getChildren().filter(e => Phaser.Math.Distance.Between(e.x,e.y, scene.player.x, scene.player.y) < 64);
+      hits.forEach(e=>{ e.hp -= 20 + scene.playerStats.level*2; e._stun = scene.time.now + 400; if(e.hp<=0) killEnemy(scene,e); });
+    } else if(cls === 'Lucznik'){
+      // rain of arrows: spawn several projectiles outward
+      for(let i=0;i<6;i++){ const ang = Phaser.Math.DegToRad( i * 60 + Phaser.Math.Between(-10,10) ); const tx = scene.player.x + Math.cos(ang)*300; const ty = scene.player.y + Math.sin(ang)*300; shootProjectile(scene, tx, ty, 8 + scene.playerStats.level); }
+    } else if(cls === 'Mag'){
+      // fire nova: AoE around player
+      scene.enemies.getChildren().forEach(e=>{ if(Phaser.Math.Distance.Between(e.x,e.y, scene.player.x, scene.player.y) < 120){ e.hp -= 30 + scene.playerStats.level*3; if(e.hp<=0) killEnemy(scene,e); } });
+    }
+  }
+
+  function shootProjectile(scene, tx, ty, dmg=10, type='arrow'){
+    const p = scene.projectiles.create(scene.player.x, scene.player.y, null).setDisplaySize(8,8);
+    p.dmg = dmg;
+    scene.physics.moveTo(p, tx, ty, 500);
+    p.update = ()=>{};
+    // destroy after 2.5s
+    scene.time.addEvent({ delay:2500, callback:()=>{ if(p && p.destroy) p.destroy(); } });
+  }
+
+  function killEnemy(scene, e){
+    if(!e.active) return;
+    // drop loot
+    if(Math.random() < 0.6) scene.inventory.Iron += Phaser.Math.Between(0,2);
+    if(Math.random() < 0.4) scene.inventory.Herb += 1;
+    if(Math.random() < 0.2) scene.inventory.Wood += 1;
+    // give xp
+    const xpGain = 10 + Phaser.Math.Between(0,20);
+    scene.playerStats.exp += xpGain;
+    // remove enemy
+    e.destroy();
+    checkLevelUp(scene);
+  }
+
+  function checkLevelUp(scene){
+    const to = scene.getXpToLevel(scene.playerStats.level);
+    while(scene.playerStats.exp >= to){
+      scene.playerStats.exp -= to; scene.playerStats.level += 1; scene.playerStats.maxHp += 10; scene.playerStats.hp = scene.playerStats.maxHp; scene.playerStats.dmg += 2;
+    }
+  }
+
+  function updateUI(scene){
+    document.getElementById('hp').innerText = Math.floor(scene.playerStats.hp);
+    document.getElementById('maxhp').innerText = Math.floor(scene.playerStats.maxHp);
+    document.getElementById('exp').innerText = Math.floor(scene.playerStats.exp);
+    document.getElementById('level').innerText = scene.playerStats.level;
+    document.getElementById('pclass').innerText = scene.playerClass;
+    document.getElementById('weapon').innerText = scene.playerWeapon.name;
+    document.getElementById('tolevel').innerText = Math.max(0, scene.getXpToLevel(scene.playerStats.level) - scene.playerStats.exp);
+    // inventory
+    const parts = [];
+    for(const k in scene.inventory) if(scene.inventory[k] > 0) parts.push(k+': '+scene.inventory[k]);
+    document.getElementById('items').innerText = parts.length ? parts.join(' | ') : '- puste -';
+  }
+
+  function spawnPickup(scene, x, y){
+    const t = Phaser.Math.RND.pick(['Iron','Herb','Wood','String','Water']);
+    const s = scene.add.text(x-8,y-8, t.charAt(0), { fontSize:'12px', color:'#fff' }).setOrigin(0.5);
+    s.setInteractive();
+    scene.itemsGroup.add(s);
+    s.type = t;
+    s.x = x; s.y = y;
+    s.on('pointerdown', ()=>{ scene.inventory[t] = (scene.inventory[t]||0) + 1; s.destroy(); });
+
+    // maybe destroy after time
+    scene.time.addEvent({ delay: 60000, callback: ()=>{ if(s && s.destroy) s.destroy(); } });
+  }
+
+  function tryCraft(scene, recipeKey){
+    const r = RECIPES[recipeKey];
+    if(!r) return;
+    // check cost
+    const cost = r.cost || {};
+    for(const mat in cost){ if((scene.inventory[mat]||0) < cost[mat]){ alert('Brakuje: '+mat); return; } }
+    // remove cost
+    for(const mat in cost) scene.inventory[mat] -= cost[mat];
+    // apply
+    if(r.equip){
+      // make as weapon and equip
+      scene.playerWeapon = { name: r.name, kind: r.equip.kind, dmg: r.equip.dmg };
+      alert('Wytworzono i wyekwipowano: '+r.name);
+    }
+    if(r.use){
+      // simple: add as consumable in inventory
+      scene.inventory[r.name] = (scene.inventory[r.name]||0) + 1; alert('Wytworzono: '+r.name);
+    }
+    updateUI(scene);
+  }
+
+  // simple use consumable on pressing U (not bound earlier)
+  window.addEventListener('keydown', (e)=>{ if(e.key.toLowerCase() === 'u'){ const scene = game.scene.scenes[0]; if(scene.inventory['Health Potion'] > 0){ scene.inventory['Health Potion']--; scene.playerStats.hp = Math.min(scene.playerStats.maxHp, scene.playerStats.hp + 40); updateUI(scene); } } });
+
+  // keep canvas responsive
+  window.addEventListener('resize', ()=>{ game.scale.resize(Math.min(window.innerWidth, MAP_W * TILE), Math.min(window.innerHeight, MAP_H * TILE)); });
+  </script>
+</body>
+</html>
